@@ -1,0 +1,306 @@
+/**
+ * Climbing Competition Scorecard Generator
+ * Creates individual scorecards for climbers from CSV data
+ */
+
+// Add custom menu when spreadsheet opens
+function onOpen() {
+  const ui = SpreadsheetApp.getUi();
+  ui.createMenu('Competition Tools')
+    .addItem('Generate Scorecards', 'generateScorecards')
+    .addToUi();
+}
+
+function generateScorecards() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  
+  // Get the summary sheet data
+  const summarySheet = ss.getSheetByName('Summary');
+  if (!summarySheet) {
+    SpreadsheetApp.getUi().alert('Error: Could not find "Summary" sheet. Please create it first.');
+    return;
+  }
+  
+  const eventName = summarySheet.getRange('B1').getValue();
+  const numRoutes = summarySheet.getRange('B2').getValue();
+  const scoringNotes = summarySheet.getRange('B3').getValue();
+  
+  if (!eventName || !numRoutes) {
+    SpreadsheetApp.getUi().alert('Error: Please fill in Event Name (B1) and Number of Routes (B2) in the Summary sheet.');
+    return;
+  }
+  
+  // Get or create Queue Cards sheet
+  let queueSheet = ss.getSheetByName('Queue Cards');
+  if (queueSheet) {
+    ss.deleteSheet(queueSheet);
+  }
+  queueSheet = ss.insertSheet('Queue Cards');
+  
+  // Hide gridlines for cleaner appearance
+  queueSheet.setHiddenGridlines(true);
+  
+  // Parse CSV data
+  const csvSheet = ss.getSheetByName('Registration');
+  if (!csvSheet) {
+    SpreadsheetApp.getUi().alert('Error: Could not find "Registration" sheet. Please upload your CSV first.');
+    return;
+  }
+  
+  const climbers = parseClimberData(csvSheet);
+  
+  if (climbers.length === 0) {
+    SpreadsheetApp.getUi().alert('No registered climbers found.');
+    return;
+  }
+  
+  // Generate scorecards
+  createScorecards(queueSheet, climbers, eventName, numRoutes, scoringNotes);
+  
+  // Format for printing (2 per page)
+  formatForPrinting(queueSheet);
+  
+  SpreadsheetApp.getUi().alert(`Success! Generated ${climbers.length} scorecards in the "Queue Cards" sheet.`);
+}
+
+function parseClimberData(sheet) {
+  const data = sheet.getDataRange().getValues();
+  const climbers = [];
+  
+  if (data.length < 2) {
+    Logger.log('Not enough rows in data');
+    return climbers;
+  }
+  
+  // Check if data is already split or needs splitting
+  let headerRow;
+  if (typeof data[0][0] === 'string' && data[0][0].includes(';')) {
+    // Data needs to be split by semicolon
+    headerRow = data[0][0].split(';');
+    Logger.log('Header (semicolon split): ' + headerRow.slice(0, 10).join(' | '));
+  } else {
+    // Data is already in separate columns
+    headerRow = data[0];
+    Logger.log('Header (already split): ' + headerRow.slice(0, 10).join(' | '));
+  }
+  
+  // Find column indices
+  const firstnameIdx = headerRow.indexOf('firstname');
+  const lastnameIdx = headerRow.indexOf('lastname');
+  const bibIdx = headerRow.indexOf('bib');
+  
+  Logger.log(`Column indices - firstname: ${firstnameIdx}, lastname: ${lastnameIdx}, bib: ${bibIdx}`);
+  
+  // Find all boulder ticket columns (they end with " boulder ticket")
+  const ticketColumns = [];
+  headerRow.forEach((header, idx) => {
+    if (header && header.toString().endsWith(' boulder ticket') && !header.toString().includes('status')) {
+      // Extract category (e.g., "F13" from "F13 boulder ticket")
+      const category = header.toString().replace(' boulder ticket', '');
+      ticketColumns.push({ index: idx, category: category });
+    }
+  });
+  
+  Logger.log(`Found ${ticketColumns.length} ticket columns: ${ticketColumns.map(t => t.category).join(', ')}`);
+  
+  // Process each climber row
+  for (let i = 1; i < data.length; i++) {
+    let row;
+    if (typeof data[i][0] === 'string' && data[i][0].includes(';')) {
+      row = data[i][0].split(';');
+    } else {
+      row = data[i];
+    }
+    
+    const firstname = row[firstnameIdx] || '';
+    const lastname = row[lastnameIdx] || '';
+    const bib = row[bibIdx] || '';
+    
+    // Skip if no name
+    if (!firstname && !lastname) continue;
+    
+    // Find which category they're registered for
+    for (let ticket of ticketColumns) {
+      const ticketValue = row[ticket.index] || '';
+      
+      // If there's a value in the ticket column, extract session number
+      if (ticketValue && ticketValue.toString().trim() !== '') {
+        // Session number is typically in the format like "Session 1" or just "1"
+        const sessionMatch = ticketValue.toString().match(/\d+/);
+        const session = sessionMatch ? sessionMatch[0] : ticketValue.toString();
+        
+        climbers.push({
+          firstname: firstname,
+          lastname: lastname,
+          name: `${firstname} ${lastname}`.trim(),
+          bib: bib,
+          category: ticket.category,
+          session: session
+        });
+        
+        Logger.log(`Added climber: ${firstname} ${lastname}, Category: ${ticket.category}, Session: ${session}`);
+      }
+    }
+  }
+  
+  Logger.log(`Total climbers found: ${climbers.length}`);
+  
+  // Sort by session first, then alphabetically by last name
+  climbers.sort((a, b) => {
+    // First sort by session (numerically)
+    const sessionA = parseInt(a.session) || 0;
+    const sessionB = parseInt(b.session) || 0;
+    if (sessionA !== sessionB) return sessionA - sessionB;
+    
+    // Then sort alphabetically by last name
+    return a.lastname.localeCompare(b.lastname);
+  });
+  
+  return climbers;
+}
+
+function createScorecards(sheet, climbers, eventName, numRoutes, scoringNotes) {
+  const COLUMNS_WIDE = 10;
+  const CARD_WIDTH_COLS = 10; // Match grid width
+  const ROWS_PER_PAGE = 63; // Standard cells that fit on one page
+  
+  // Calculate total rows needed
+  const numGridRows = Math.ceil(numRoutes / COLUMNS_WIDE);
+  const totalRowsNeeded = (32 * climbers.length) + 100; // Buffer
+  
+  // Ensure sheet has enough rows
+  const currentRows = sheet.getMaxRows();
+  if (totalRowsNeeded > currentRows) {
+    sheet.insertRowsAfter(currentRows, totalRowsNeeded - currentRows);
+  }
+  
+  // Ensure sheet has enough columns
+  if (sheet.getMaxColumns() < CARD_WIDTH_COLS) {
+    sheet.insertColumnsAfter(sheet.getMaxColumns(), CARD_WIDTH_COLS - sheet.getMaxColumns());
+  }
+  
+  let currentRow = 1;
+  const STANDARD_ROW_HEIGHT = 21; // Standard row height in pixels
+  
+  for (let i = 0; i < climbers.length; i++) {
+    const climber = climbers[i];
+    const cardStartRow = currentRow;
+    const isOddCard = (i % 2 === 0); // 0-indexed, so even index = odd card number (1st, 3rd, etc.)
+    
+    // Track rows used (accounting for double-height rows as 2 rows)
+    let rowsUsedCount = 0;
+    
+    // Header section
+    sheet.getRange(currentRow, 1).setValue('Competition:').setFontWeight('bold');
+    sheet.getRange(currentRow, 2, 1, CARD_WIDTH_COLS - 1).merge().setValue(eventName);
+    currentRow++;
+    rowsUsedCount++;
+    
+    // Name row - double height with larger font
+    sheet.getRange(currentRow, 1).setValue('Name:').setFontWeight('bold').setFontSize(16);
+    sheet.getRange(currentRow, 2, 1, CARD_WIDTH_COLS - 1).merge().setValue(climber.name).setFontSize(16);
+    sheet.setRowHeight(currentRow, STANDARD_ROW_HEIGHT * 2);
+    currentRow++;
+    rowsUsedCount += 2; // Counts as 2 rows
+    
+    // Category, Session, and Bib row - double height with larger font
+    sheet.getRange(currentRow, 1).setValue('Category:').setFontWeight('bold').setFontSize(16);
+    sheet.getRange(currentRow, 2, 1, 2).merge().setValue(climber.category).setFontSize(16);
+    
+    sheet.getRange(currentRow, 4).setValue('Session:').setFontWeight('bold').setFontSize(16);
+    sheet.getRange(currentRow, 5, 1, 2).merge().setValue(climber.session).setHorizontalAlignment('left').setFontSize(16);
+    
+    sheet.getRange(currentRow, 7).setValue('Bib #:').setFontWeight('bold').setFontSize(16);
+    sheet.getRange(currentRow, 8, 1, 2).merge().setValue(climber.bib).setHorizontalAlignment('left').setFontSize(16);
+    sheet.setRowHeight(currentRow, STANDARD_ROW_HEIGHT * 2);
+    currentRow++;
+    rowsUsedCount += 2; // Counts as 2 rows
+    
+    // Blank row
+    currentRow++;
+    rowsUsedCount++;
+    
+    // Create climb grid with double-height rows
+    const gridStartRow = currentRow;
+    
+    let climbNum = 1;
+    for (let row = 0; row < numGridRows; row++) {
+      // Set grid row to double height (42px = 2 standard rows)
+      sheet.setRowHeight(gridStartRow + row, STANDARD_ROW_HEIGHT * 2);
+      
+      for (let col = 0; col < COLUMNS_WIDE; col++) {
+        if (climbNum <= numRoutes) {
+          const cell = sheet.getRange(gridStartRow + row, col + 1);
+          cell.setValue(climbNum);
+          cell.setFontColor('#cccccc'); // Light grey
+          cell.setFontSize(10);
+          cell.setVerticalAlignment('top');
+          cell.setHorizontalAlignment('left');
+          cell.setBorder(true, true, true, true, true, true);
+          climbNum++;
+        }
+      }
+    }
+    
+    currentRow = gridStartRow + numGridRows;
+    rowsUsedCount += (numGridRows * 2); // Each grid row counts as 2 standard rows
+    
+    // Scoring notes
+    if (scoringNotes) {
+      currentRow++; // Blank row
+      rowsUsedCount++;
+      
+      sheet.getRange(currentRow, 1).setValue('Scoring:').setFontWeight('bold');
+      sheet.getRange(currentRow, 2, 1, CARD_WIDTH_COLS - 1).merge().setValue(scoringNotes).setWrap(true);
+      currentRow++;
+      rowsUsedCount++;
+    }
+    
+    // Simple approach: 
+    // - Odd cards get padded to 30 rows, then we add 1 spacing row = 31 total
+    // - Even cards get padded to 31 rows, then we add 1 spacing row = 32 total
+    // This gives us 31 + 32 = 63 rows per page pair
+    
+    if (isOddCard) {
+      // Odd card: pad to 30 row-equivalents
+      const paddingNeeded = 30 - rowsUsedCount;
+      
+      if (paddingNeeded > 0) {
+        currentRow += paddingNeeded;
+      } else if (paddingNeeded < 0) {
+        Logger.log(`Warning: Card ${i + 1} (${climber.name}) is ${-paddingNeeded} rows too tall`);
+      }
+      
+      // Add 1 normal spacing row
+      currentRow++;
+      
+    } else {
+      // Even card: pad to 31 row-equivalents
+      const paddingNeeded = 31 - rowsUsedCount;
+      
+      if (paddingNeeded > 0) {
+        currentRow += paddingNeeded;
+      } else if (paddingNeeded < 0) {
+        Logger.log(`Warning: Card ${i + 1} (${climber.name}) is ${-paddingNeeded} rows too tall`);
+      }
+      
+      // Add 2 spacing rows after even card (end of page) to prevent creep
+      if (i < climbers.length - 1) {
+        currentRow += 2;
+      }
+    }
+  }
+}
+
+function formatForPrinting(sheet) {
+  // Set default column widths
+  for (let i = 1; i <= 12; i++) {
+    sheet.setColumnWidth(i, 100);
+  }
+  
+  // Set print settings
+  sheet.getRange('A1').activate();
+  
+  // Note: Some print settings need to be set manually in Google Sheets
+  // File > Print > Set margins to 0.5" and orientation to Portrait
+}
